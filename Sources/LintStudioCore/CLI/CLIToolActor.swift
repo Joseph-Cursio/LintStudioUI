@@ -290,12 +290,23 @@ public actor CLIToolActor {
         ([command] + arguments).map(escapeShellArgument).joined(separator: " ")
     }
 
-    /// Wraps a value in single quotes if it contains shell-significant characters.
+    /// The characters that mean nothing to a shell, wherever they are in a word.
+    private static let plainShellCharacters = Set(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./:,+@".unicodeScalars
+    )
+
+    /// Returns `value` in a form that a shell passes on unchanged, as one word:
+    /// in single quotes, unless it is plain text such as a rule name or a simple path.
     public static func escapeShellArgument(_ value: String) -> String {
-        if value.contains(" ") || value.contains("'") || value.contains("\"") {
-            let escaped = value.replacingOccurrences(of: "'", with: "'\"'\"'")
-            return "'\(escaped)'"
+        // Scalars, not characters: a quote with a combining accent after it is
+        // one character to Swift, but still a quote to the shell.
+        let scalars = value.unicodeScalars
+        if !scalars.isEmpty, scalars.allSatisfy(plainShellCharacters.contains) {
+            return value
         }
-        return value
+        let escaped = scalars.split(separator: "'", omittingEmptySubsequences: false)
+            .map(String.init)
+            .joined(separator: "'\"'\"'")
+        return "'\(escaped)'"
     }
 }
