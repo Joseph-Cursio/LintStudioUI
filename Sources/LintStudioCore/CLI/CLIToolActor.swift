@@ -168,6 +168,10 @@ public actor CLIToolActor {
     /// timeout, `.notFound` on exit 127, `.executionFailed` on any exit code
     /// outside `successExitCodes`; otherwise returns the result.
     ///
+    /// The tool needn't read all of `stdin`, or any of it: its exit code decides.
+    /// Cancelling the calling task doesn't stop the tool; the run ends when the
+    /// tool is done or at the timeout.
+    ///
     /// - Parameter workingDirectory: the directory to launch the process in. Set
     ///   this when the tool resolves configuration relative to its current
     ///   directory — SwiftLint, for instance, discovers `.swiftlint.yml` (and its
@@ -253,79 +257,18 @@ public actor CLIToolActor {
     // MARK: - Process launching
 
     private func launch(_ process: Process, stdin: Data?) async throws -> CLIToolResult {
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-
-        let inputPipe = stdin.map { _ in Pipe() }
-        if let inputPipe {
-            process.standardInput = inputPipe
-        }
-
-        // Bridge the exit to `await` via the termination handler instead of the
-        // blocking `process.waitUntilExit()` below. Set before `run()` so the
-        // signal is never missed, even for a process that exits immediately.
-        let exitSignal = ProcessExitSignal()
-        process.terminationHandler = { finished in
-            exitSignal.resume(finished.terminationStatus)
-        }
-
+        let exchange = ProcessExchange(process: process, input: stdin)
         do {
             try process.run()
         } catch {
+            // The handler holds the exchange, whose pipes would stay open: Foundation
+            // doesn't let go of the handler of a process that never ran.
+            process.terminationHandler = nil
             throw CLIToolError.executionFailed(
                 message: "Failed to launch \(toolName): \(error.localizedDescription)"
             )
         }
-
-        if let inputPipe, let stdin {
-            inputPipe.fileHandleForWriting.write(stdin)
-            inputPipe.fileHandleForWriting.closeFile()
-        }
-
-        // On timeout, kill the process: that closes its pipes, which unblocks
-        // the (uncancellable) blocking reads below. Cancelling the timeout task
-        // when the process finishes on its own makes `value` report `false`.
-        let timeoutNs = timeoutSeconds * 1_000_000_000
-        let timeoutTask = Task { () -> Bool in
-            do {
-                try await Task.sleep(nanoseconds: timeoutNs)
-            } catch {
-                return false
-            }
-            await Self.terminate(process)
-            return true
-        }
-
-        async let stdoutRead = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        async let stderrRead = errorPipe.fileHandleForReading.readDataToEndOfFile()
-        let stdout = await stdoutRead
-        let stderr = await stderrRead
-        // Await termination via the handler-backed signal rather than
-        // `process.waitUntilExit()`: that blocking call can wedge forever on a
-        // cooperative thread even after the pipes reach EOF and the child has
-        // been reaped, a hang the timeout below can't rescue (it only unblocks
-        // the reads). Reproduces reliably under many rapid back-to-back runs.
-        let exitCode = await exitSignal.value
-
-        timeoutTask.cancel()
-        let didTimeout = await timeoutTask.value
-
-        return CLIToolResult(
-            stdout: stdout,
-            stderr: stderr,
-            exitCode: didTimeout ? -1 : exitCode,
-            didTimeout: didTimeout
-        )
-    }
-
-    private static func terminate(_ process: Process) async {
-        process.terminate()
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        if process.isRunning {
-            kill(process.processIdentifier, SIGKILL)
-        }
+        return await exchange.result(of: process, timeoutSeconds: timeoutSeconds)
     }
 
     // MARK: - Environment & shell helpers
